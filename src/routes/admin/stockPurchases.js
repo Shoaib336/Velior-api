@@ -219,6 +219,111 @@ router.post('/stock-purchases', async (req, res) => {
   ok(res, result, body.status === 'received' ? 'Added to stock' : 'Batch saved', 201);
 });
 
+// A whole production run in one go: every perfume/size that came in with its
+// own cost per unit, plus the run's extra expenses (shipping, customs…). The
+// extras are spread over all the units equally, so each item's purchase price
+// is its own cost plus its share. Each item is saved as its own batch, with
+// the breakdown (purchase + each extra's share) as its cost lines.
+const runSchema = z.object({
+  items: z
+    .array(
+      z.object({
+        slug: z.string({ error: 'Pick a product' }).trim().min(1, 'Pick a product').max(60),
+        size: z.string({ error: 'Pick a size' }).trim().min(1, 'Pick a size').max(30),
+        qty: fields.qty,
+        unitCost: rupees.max(10_000_000, 'That cost is too large'),
+      }),
+    )
+    .min(1, 'Add at least one product')
+    .max(50, 'Up to 50 products in one batch'),
+  extras: z
+    .array(
+      z.object({
+        label: z.string().trim().min(1, 'Name this expense, e.g. Shipping').max(60),
+        amount: rupees,
+      }),
+    )
+    .max(11, 'Up to 11 extra expenses')
+    .default([]),
+  supplier: fields.supplier.default(''),
+  note: fields.note.default(''),
+  purchasedOn: fields.purchasedOn.default(() => dayKey(new Date())),
+  status: z.enum(['ordered', 'received']).default('received'),
+});
+
+/** Splits `amount` over the items by units, in whole rupees that add back up to it. */
+const spread = (amount, qtys) => {
+  const units = qtys.reduce((a, b) => a + b, 0);
+  const exact = qtys.map((q) => (amount * q) / units);
+  const parts = exact.map(Math.floor);
+  let left = amount - parts.reduce((a, b) => a + b, 0);
+  const order = exact.map((x, i) => [x - Math.floor(x), i]).sort((a, b) => b[0] - a[0]);
+  for (const [, i] of order) {
+    if (left <= 0) break;
+    parts[i] += 1;
+    left -= 1;
+  }
+  return parts;
+};
+
+router.post('/stock-purchases/run', async (req, res) => {
+  const body = parse(runSchema, req.body);
+  const seen = new Set();
+  body.items.forEach((it, i) => {
+    const k = `${it.slug}|${it.size}`;
+    if (seen.has(k)) throw fieldError(400, `items.${i}.size`, 'This product and size is already in the batch');
+    seen.add(k);
+  });
+  const qtys = body.items.map((it) => it.qty);
+  const shares = body.extras.map((e) => spread(e.amount, qtys));
+  const received = body.status === 'received';
+
+  const result = await transaction(async (conn) => {
+    const slugs = [...new Set(body.items.map((it) => it.slug))];
+    const [products] = await conn.query('SELECT id, slug, name FROM products WHERE slug IN (?) FOR UPDATE', [slugs]);
+    const bySlug = Object.fromEntries(products.map((p) => [p.slug, p]));
+    const purchases = [];
+    const stock = [];
+    for (const [i, it] of body.items.entries()) {
+      const product = bySlug[it.slug];
+      if (!product) throw fieldError(404, `items.${i}.slug`, 'Product not found');
+      if (!(await lockSize(conn, product.id, it.size))) {
+        throw fieldError(400, `items.${i}.size`, `${product.name} has no ${it.size} size`);
+      }
+      const costs = [
+        { label: 'Purchase', amount: it.qty * it.unitCost },
+        ...body.extras.map((e, j) => ({ label: e.label, amount: shares[j][i] })),
+      ];
+      const cost = pricing({ qty: it.qty, costs });
+      const [inserted] = await conn.query(
+        `INSERT INTO stock_purchases
+           (product_id, product_name, size_label, qty, unit_cost, total_cost, costs, supplier, note, purchased_on, status, received_on)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          product.id,
+          product.name,
+          it.size,
+          it.qty,
+          cost.unitCost,
+          cost.totalCost,
+          JSON.stringify(cost.costs),
+          body.supplier,
+          body.note,
+          body.purchasedOn,
+          body.status,
+          received ? body.purchasedOn : null,
+        ],
+      );
+      if (received) {
+        stock.push({ slug: it.slug, ...(await receive(conn, product.id, it.size, { qty: it.qty, totalCost: cost.totalCost })) });
+      }
+      purchases.push(await findOne(conn, inserted.insertId));
+    }
+    return { purchases, products: stock };
+  });
+  ok(res, result, received ? 'Added to stock' : 'Batch saved', 201);
+});
+
 // Supplier, note and date can always change. Units and cost only while the
 // batch is still being made — once received they're in stock and costs.
 router.patch('/stock-purchases/:id', async (req, res) => {

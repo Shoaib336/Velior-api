@@ -95,24 +95,184 @@ const filterSql = (query) => {
   return { sql: where.length ? `WHERE ${where.join(' AND ')}` : '', params };
 };
 
+/**
+ * WHERE clause for partner invoices in Sale History, or null when they're
+ * not wanted or the filters rule them out. An invoice counts as a delivered
+ * wholesale sale; stores have no gender, so a gender filter leaves them out.
+ */
+const invoiceFilterSql = (query) => {
+  if (query.wholesale !== '1') return null;
+  if (query.channel && query.channel !== 'wholesale') return null;
+  if (['male', 'female'].includes(query.gender)) return null;
+  const statuses = String(query.status ?? '')
+    .split(',')
+    .filter((s) => STATUSES.includes(s));
+  if (statuses.length && !statuses.includes('delivered')) return null;
+
+  const where = [];
+  const params = [];
+  if (isDayKey(query.from ?? '')) {
+    where.push('pi.issued_on >= ?');
+    params.push(query.from);
+  }
+  if (isDayKey(query.to ?? '')) {
+    where.push('pi.issued_on <= ?');
+    params.push(query.to);
+  }
+
+  const item = [];
+  if (query.product) {
+    item.push('pii.slug = ?');
+    params.push(String(query.product));
+  }
+  if (['men', 'women', 'unisex'].includes(query.audience)) {
+    item.push('p.audience = ?');
+    params.push(query.audience);
+  }
+  if (query.size) {
+    item.push('pii.size_label = ?');
+    params.push(String(query.size));
+  }
+  if (item.length) {
+    where.push(`EXISTS (SELECT 1 FROM partner_invoice_items pii LEFT JOIN products p ON p.id = pii.product_id
+                         WHERE pii.invoice_id = pi.id AND ${item.join(' AND ')})`);
+  }
+
+  // Store name, or the invoice number ("INV-003", "3").
+  const q = String(query.q ?? '').trim().slice(0, 100);
+  if (q) {
+    const ors = ['ps.name LIKE ?'];
+    params.push(like(q));
+    const no = q.match(/^(?:inv[\s-]*)?0*(\d+)$/i);
+    if (no) {
+      ors.push('pi.invoice_no = ?');
+      params.push(Number(no[1]));
+    }
+    where.push(`(${ors.join(' OR ')})`);
+  }
+
+  return { sql: where.length ? `WHERE ${where.join(' AND ')}` : '', params };
+};
+
+const INVOICES = 'FROM partner_invoices pi JOIN partner_stores ps ON ps.id = pi.store_id';
+
+/** Partner invoices by id → the order shape, so Sale History lists them as wholesale sales. */
+const invoicesAsOrders = async (ids) => {
+  if (ids.length === 0) return [];
+  const [rows] = await pool.query(
+    `SELECT pi.*, ps.name AS store_name, ps.phone, ps.address, ps.city ${INVOICES} WHERE pi.id IN (?)`,
+    [ids],
+  );
+  const [items] = await pool.query(
+    `SELECT pii.*, p.audience FROM partner_invoice_items pii LEFT JOIN products p ON p.id = pii.product_id
+      WHERE pii.invoice_id IN (?) ORDER BY pii.id`,
+    [ids],
+  );
+  return rows.map((inv) => {
+    const own = items.filter((i) => i.invoice_id === inv.id);
+    const placedAt = new Date(`${inv.issued_on}T12:00:00`).toISOString();
+    return {
+      key: `invoice-${inv.id}`,
+      storeId: inv.store_id,
+      invoiceId: inv.id,
+      number: `INV-${String(inv.invoice_no).padStart(3, '0')}`,
+      status: 'delivered',
+      placedAt,
+      deliveredAt: placedAt,
+      customer: {
+        fullName: inv.store_name,
+        gender: null,
+        whatsapp: inv.phone,
+        address: [inv.address, inv.city].filter(Boolean).join(', '),
+      },
+      paymentMethod: 'Partner invoice',
+      channel: 'wholesale',
+      promoCode: null,
+      totals: {
+        items: inv.items_count,
+        subtotal: inv.total,
+        discountRate: 0,
+        discount: 0,
+        delivery: 0,
+        total: inv.total,
+        cost: own.reduce((n, i) => n + i.qty * i.unit_cost, 0),
+      },
+      items: own.map((i) => ({
+        slug: i.slug,
+        name: i.product_name,
+        size: i.size_label,
+        qty: i.qty,
+        unitPrice: i.unit_price,
+        unitCost: i.unit_cost,
+        audience: i.audience ?? 'unisex',
+      })),
+    };
+  });
+};
+
+// `wholesale=1` (Sale History) mixes partner invoices in as wholesale sales,
+// newest first with the orders; `channel=wholesale` lists only them.
 router.get('/orders', async (req, res) => {
   const { page, pageSize, offset } = paging(req.query);
-  const filter = filterSql(req.query);
+  const filter = req.query.channel === 'wholesale' ? null : filterSql(req.query);
+  const inv = invoiceFilterSql(req.query);
 
-  const [rows] = await pool.query(
-    `SELECT o.* FROM orders o ${filter.sql} ORDER BY o.placed_at DESC, o.id DESC LIMIT ? OFFSET ?`,
-    [...filter.params, pageSize, offset],
-  );
-  const [[summary]] = await pool.query(
-    `SELECT COUNT(*) AS total,
-            COALESCE(SUM(CASE WHEN o.status = 'delivered' THEN o.total ELSE 0 END), 0) AS value,
-            COALESCE(SUM(CASE WHEN o.status <> 'cancelled' THEN o.total ELSE 0 END), 0) AS sale,
-            COALESCE(SUM(CASE WHEN o.status <> 'cancelled' THEN c.cost ELSE 0 END), 0) AS cost
-       FROM orders o
-       LEFT JOIN (SELECT order_id, SUM(qty * unit_cost) AS cost FROM order_items GROUP BY order_id) c ON c.order_id = o.id
-       ${filter.sql}`,
-    filter.params,
-  );
+  const parts = [];
+  const params = [];
+  if (filter) {
+    parts.push(`SELECT 'order' AS kind, o.id, o.placed_at AS at FROM orders o ${filter.sql}`);
+    params.push(...filter.params);
+  }
+  if (inv) {
+    parts.push(`SELECT 'invoice' AS kind, pi.id, TIMESTAMP(pi.issued_on, '12:00:00') AS at ${INVOICES} ${inv.sql}`);
+    params.push(...inv.params);
+  }
+  const [picked] = parts.length
+    ? await pool.query(`${parts.join(' UNION ALL ')} ORDER BY at DESC, id DESC LIMIT ? OFFSET ?`, [
+        ...params,
+        pageSize,
+        offset,
+      ])
+    : [[]];
+
+  const orderIds = picked.filter((r) => r.kind === 'order').map((r) => r.id);
+  const [orderRows] = orderIds.length ? await pool.query('SELECT * FROM orders WHERE id IN (?)', [orderIds]) : [[]];
+  const shaped = await withItems(orderRows, pool, ADMIN);
+  const invoices = await invoicesAsOrders(picked.filter((r) => r.kind === 'invoice').map((r) => r.id));
+  const byKey = new Map([
+    ...orderRows.map((o, i) => [`order-${o.id}`, shaped[i]]),
+    ...invoices.map((x) => [x.key, x]),
+  ]);
+  const orders = picked.map((r) => byKey.get(`${r.kind}-${r.id}`));
+
+  const summary = { total: 0, value: 0, sale: 0, cost: 0 };
+  if (filter) {
+    const [[s]] = await pool.query(
+      `SELECT COUNT(*) AS total,
+              COALESCE(SUM(CASE WHEN o.status = 'delivered' THEN o.total ELSE 0 END), 0) AS value,
+              COALESCE(SUM(CASE WHEN o.status <> 'cancelled' THEN o.total ELSE 0 END), 0) AS sale,
+              COALESCE(SUM(CASE WHEN o.status <> 'cancelled' THEN c.cost ELSE 0 END), 0) AS cost
+         FROM orders o
+         LEFT JOIN (SELECT order_id, SUM(qty * unit_cost) AS cost FROM order_items GROUP BY order_id) c ON c.order_id = o.id
+         ${filter.sql}`,
+      filter.params,
+    );
+    for (const k of Object.keys(summary)) summary[k] += Number(s[k]);
+  }
+  if (inv) {
+    const [[s]] = await pool.query(
+      `SELECT COUNT(*) AS total, COALESCE(SUM(pi.total), 0) AS sale, COALESCE(SUM(c.cost), 0) AS cost
+         ${INVOICES}
+         LEFT JOIN (SELECT invoice_id, SUM(qty * unit_cost) AS cost FROM partner_invoice_items GROUP BY invoice_id) c
+           ON c.invoice_id = pi.id
+         ${inv.sql}`,
+      inv.params,
+    );
+    summary.total += Number(s.total);
+    summary.value += Number(s.sale);
+    summary.sale += Number(s.sale);
+    summary.cost += Number(s.cost);
+  }
 
   // Stat cards ignore the filters.
   const [byStatus] = await pool.query(
@@ -127,7 +287,7 @@ router.get('/orders', async (req, res) => {
   counts.all = byStatus.reduce((n, r) => n + r.n, 0);
 
   ok(res, {
-    orders: await withItems(rows, pool, ADMIN),
+    orders,
     total: summary.total,
     page,
     pageSize,
@@ -136,10 +296,10 @@ router.get('/orders', async (req, res) => {
     // sale / cost / margin leave cancelled orders out.
     summary: {
       count: summary.total,
-      value: Number(summary.value),
-      sale: Number(summary.sale),
-      cost: Number(summary.cost),
-      margin: Number(summary.sale) - Number(summary.cost),
+      value: summary.value,
+      sale: summary.sale,
+      cost: summary.cost,
+      margin: summary.sale - summary.cost,
     },
   });
 });
