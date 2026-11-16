@@ -132,8 +132,12 @@ router.get('/dashboard', async (req, res) => {
     'SELECT COALESCE(SUM(amount), 0) AS spent FROM expenses WHERE spent_on >= ? AND spent_on <= ?',
     [range.from, range.to],
   );
-  const expenses = n(spent);
-  const profit = sales.sale - sales.cost;
+  // PR (gifted) sales are marketing: their stock cost counts as an Ads
+  // expense (the Expenses page lists them too), not as cost of goods.
+  const prCost = sales.channels.pr.cost;
+  const expenses = n(spent) + prCost;
+  const netPurchase = sales.cost - prCost;
+  const profit = sales.sale - netPurchase;
 
   let saleChange = null;
   if (preset !== 'all') {
@@ -168,11 +172,11 @@ router.get('/dashboard', async (req, res) => {
     range,
     finance: {
       netSale: sales.sale,
-      netPurchase: sales.cost,
+      netPurchase,
       totalOrders: sales.count,
       units: sales.units,
       expenses,
-      netPurchaseWithExpenses: sales.cost + expenses,
+      netPurchaseWithExpenses: netPurchase + expenses,
       profit,
       profitAfterExpenses: profit - expenses,
       saleChange,

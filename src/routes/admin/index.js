@@ -16,6 +16,7 @@ import expenseRoutes from './expenses.js';
 import partnerStoreRoutes from './partnerStores.js';
 import partnerInvoiceRoutes from './partnerInvoices.js';
 import investorRoutes from './investors.js';
+import materialRoutes from './materials.js';
 
 const router = Router();
 
@@ -35,6 +36,7 @@ router.use(
   partnerStoreRoutes,
   partnerInvoiceRoutes,
   investorRoutes,
+  materialRoutes,
 );
 
 export default router;

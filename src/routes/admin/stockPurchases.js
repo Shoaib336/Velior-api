@@ -1,4 +1,8 @@
-// Production batches ("stock purchases"): units of one product size Velior
+// Production batches ("stock purchases"). Since 2026-11-16 a batch line is a
+// raw material (oil, bottles, boxes…): received, it goes onto that
+// material's stock (bottling, in materials.js, turns materials into
+// bottles). Older batches name a finished product size instead —
+// units of one product size Velior
 // has made or bought in, where, and what they cost — as one cost per unit or
 // as a breakdown (oil, bottles, packaging…) that adds up to the batch total.
 // A batch is either still being made ("ordered": budget committed, no stock
@@ -10,6 +14,7 @@ import { z } from 'zod';
 import pool, { transaction } from '../../db.js';
 import { HttpError, fieldError, idParam, ok, paging, parse } from '../../lib/http.js';
 import { dayKey, isDayKey } from '../../lib/dates.js';
+import { addMaterial, addToSize, lockSize, takeMaterial } from '../../lib/materials.js';
 
 const router = Router();
 
@@ -78,6 +83,10 @@ const parseCosts = (value) => (typeof value === 'string' ? JSON.parse(value) : v
 
 const shape = (r) => ({
   id: r.id,
+  kind: r.material_id || (!r.product_id && r.unit) ? 'material' : 'product',
+  materialId: r.material_id ?? null,
+  materialKind: r.material_kind ?? null,
+  unit: r.unit || null,
   slug: r.slug,
   productName: r.product_name,
   size: r.size_label,
@@ -93,35 +102,26 @@ const shape = (r) => ({
   createdAt: r.created_at,
 });
 
-const SELECT = `SELECT sp.*, p.slug FROM stock_purchases sp LEFT JOIN products p ON p.id = sp.product_id`;
+const SELECT = `SELECT sp.*, p.slug, m.kind AS material_kind FROM stock_purchases sp
+  LEFT JOIN products p ON p.id = sp.product_id LEFT JOIN materials m ON m.id = sp.material_id`;
 
 const findOne = async (conn, id) => {
   const [[row]] = await conn.query(`${SELECT} WHERE sp.id = ?`, [id]);
   return shape(row);
 };
 
-const lockSize = async (conn, productId, size) => {
-  const [[row]] = await conn.query(
-    `SELECT ps.id, ps.stock, ps.unit_cost, p.name FROM product_sizes ps JOIN products p ON p.id = ps.product_id
-      WHERE ps.product_id = ? AND ps.label = ? FOR UPDATE`,
-    [productId, size],
-  );
-  return row;
-};
+const receive = addToSize;
 
-/** Puts a batch's units on its size's shelf and re-averages that size's purchase price. */
-const receive = async (conn, productId, size, { qty, totalCost }) => {
-  const row = await lockSize(conn, productId, size);
-  if (!row) throw new HttpError(409, `This product no longer has a ${size} size, so the batch has nowhere to go`);
-  const units = row.stock + qty;
-  // Weighted average; a size with no recorded cost just takes this batch's.
-  const unitCost =
-    row.unit_cost > 0 && row.stock > 0
-      ? Math.round((row.stock * row.unit_cost + totalCost) / units)
-      : Math.round(totalCost / qty);
-  await conn.query('UPDATE product_sizes SET stock = ?, unit_cost = ? WHERE id = ?', [units, unitCost, row.id]);
-  return { size, stock: units, unitCost };
-};
+/** A received batch goes onto its material's stock, or (older batches) its product size's. */
+const receiveRow = async (conn, row) =>
+  row.material_id
+    ? { material: await addMaterial(conn, row.material_id, row.qty, row.total_cost) }
+    : {
+        product: {
+          slug: row.slug,
+          ...(await receive(conn, row.product_id, row.size_label, { qty: row.qty, totalCost: row.total_cost })),
+        },
+      };
 
 // Filters: q (product, supplier or note), status, slug, from/to (batch date).
 // The summary covers every matching batch, not just the page.
@@ -142,6 +142,12 @@ router.get('/stock-purchases', async (req, res) => {
     where.push('p.slug = ?');
     params.push(String(req.query.slug));
   }
+  if (req.query.material) {
+    where.push('sp.material_id = ?');
+    params.push(Number(req.query.material) || 0);
+  }
+  if (req.query.type === 'materials') where.push('sp.material_id IS NOT NULL');
+  if (req.query.type === 'products') where.push('sp.material_id IS NULL');
   if (isDayKey(req.query.from ?? '')) {
     where.push('sp.purchased_on >= ?');
     params.push(req.query.from);
@@ -324,6 +330,85 @@ router.post('/stock-purchases/run', async (req, res) => {
   ok(res, result, received ? 'Added to stock' : 'Batch saved', 201);
 });
 
+// A production run of raw materials: each line is a material, how much came
+// (ml / g / pieces) and what that line cost in total; extras (shipping,
+// customs…) are split over the lines by value. Each line is saved as its own
+// batch; received, it goes onto the material's stock at that cost.
+const materialRunSchema = z.object({
+  items: z
+    .array(
+      z.object({
+        materialId: z.number({ error: 'Pick a material' }).int().min(1, 'Pick a material'),
+        qty: z
+          .number({ error: 'Enter how much came' })
+          .int('Enter whole ml / g / pieces')
+          .min(1, 'Enter how much came')
+          .max(100_000_000, 'That is too much'),
+        amount: rupees,
+      }),
+    )
+    .min(1, 'Add at least one material')
+    .max(50, 'Up to 50 materials in one batch'),
+  extras: runSchema.shape.extras,
+  supplier: fields.supplier.default(''),
+  note: fields.note.default(''),
+  purchasedOn: fields.purchasedOn.default(() => dayKey(new Date())),
+  status: z.enum(['ordered', 'received']).default('received'),
+});
+
+router.post('/stock-purchases/materials', async (req, res) => {
+  const body = parse(materialRunSchema, req.body);
+  const seen = new Set();
+  body.items.forEach((it, i) => {
+    if (seen.has(it.materialId)) throw fieldError(400, `items.${i}.materialId`, 'This material is already in the batch');
+    seen.add(it.materialId);
+  });
+  const amounts = body.items.map((it) => it.amount);
+  // Split by value; with every line at 0, evenly by line.
+  const weights = amounts.some((a) => a > 0) ? amounts : amounts.map(() => 1);
+  const shares = body.extras.map((e) => spread(e.amount, weights));
+  const received = body.status === 'received';
+
+  const result = await transaction(async (conn) => {
+    const [mats] = await conn.query('SELECT id, name, unit FROM materials WHERE id IN (?) FOR UPDATE', [[...seen]]);
+    const byId = Object.fromEntries(mats.map((m) => [m.id, m]));
+    const purchases = [];
+    const materials = [];
+    for (const [i, it] of body.items.entries()) {
+      const mat = byId[it.materialId];
+      if (!mat) throw fieldError(404, `items.${i}.materialId`, 'Material not found');
+      const costs = [
+        { label: 'Purchase', amount: it.amount },
+        ...body.extras.map((e, j) => ({ label: e.label, amount: shares[j][i] })),
+      ];
+      const cost = pricing({ qty: it.qty, costs });
+      const [inserted] = await conn.query(
+        `INSERT INTO stock_purchases
+           (material_id, product_name, unit, qty, unit_cost, total_cost, costs, supplier, note, purchased_on, status, received_on)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          mat.id,
+          mat.name,
+          mat.unit,
+          it.qty,
+          cost.unitCost,
+          cost.totalCost,
+          JSON.stringify(cost.costs),
+          body.supplier,
+          body.note,
+          body.purchasedOn,
+          body.status,
+          received ? body.purchasedOn : null,
+        ],
+      );
+      if (received) materials.push(await addMaterial(conn, mat.id, it.qty, cost.totalCost));
+      purchases.push(await findOne(conn, inserted.insertId));
+    }
+    return { purchases, materials };
+  });
+  ok(res, result, received ? 'Added to materials' : 'Batch saved', 201);
+});
+
 // Supplier, note and date can always change. Units and cost only while the
 // batch is still being made — once received they're in stock and costs.
 router.patch('/stock-purchases/:id', async (req, res) => {
@@ -370,11 +455,11 @@ router.post('/stock-purchases/:id/receive', async (req, res) => {
     const [[row]] = await conn.query(`${SELECT} WHERE sp.id = ? FOR UPDATE`, [id]);
     if (!row) throw new HttpError(404, 'Batch not found');
     if (row.status === 'received') throw new HttpError(409, 'This batch is already in stock');
-    if (!row.product_id) throw new HttpError(409, 'This product was deleted, so the batch has nowhere to go');
+    if (!row.product_id && !row.material_id) throw new HttpError(409, 'This item was deleted, so the batch has nowhere to go');
     if (receivedOn < row.purchased_on) throw fieldError(400, 'receivedOn', "It can't arrive before it was ordered");
     await conn.query("UPDATE stock_purchases SET status = 'received', received_on = ? WHERE id = ?", [receivedOn, id]);
-    const stock = await receive(conn, row.product_id, row.size_label, { qty: row.qty, totalCost: row.total_cost });
-    return { purchase: await findOne(conn, id), product: { slug: row.slug, ...stock } };
+    const moved = await receiveRow(conn, row);
+    return { purchase: await findOne(conn, id), ...moved };
   });
   ok(res, result, 'Added to stock');
 });
@@ -386,7 +471,11 @@ router.delete('/stock-purchases/:id', async (req, res) => {
   await transaction(async (conn) => {
     const [[row]] = await conn.query('SELECT * FROM stock_purchases WHERE id = ? FOR UPDATE', [id]);
     if (!row) throw new HttpError(404, 'Batch not found');
-    const size = row.product_id && row.status === 'received' ? await lockSize(conn, row.product_id, row.size_label) : null;
+    if (row.material_id && row.status === 'received') {
+      await takeMaterial(conn, row.material_id, row.qty, { what: 'taken back — some was already used in bottling' });
+    }
+    const size =
+      !row.material_id && row.product_id && row.status === 'received' ? await lockSize(conn, row.product_id, row.size_label) : null;
     if (size) {
       if (size.stock < row.qty) {
         throw new HttpError(

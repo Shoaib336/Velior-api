@@ -157,11 +157,31 @@ CREATE TABLE IF NOT EXISTS settings (
   PRIMARY KEY (section)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
+-- Raw materials (oil, bottles, boxes…) bought in production and used in bottling.
+CREATE TABLE IF NOT EXISTS materials (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  name VARCHAR(80) NOT NULL,
+  kind ENUM('oil','bottle','box','other') NOT NULL DEFAULT 'other',
+  unit ENUM('ml','g','pcs') NOT NULL DEFAULT 'pcs',
+  product_id INT UNSIGNED DEFAULT NULL,        -- oil: the fragrance it makes
+  size_label VARCHAR(30) NOT NULL DEFAULT '',  -- bottle / box: the size it's for ('' = any)
+  stock DECIMAL(14,2) NOT NULL DEFAULT 0,
+  unit_cost DECIMAL(14,4) NOT NULL DEFAULT 0,  -- average cost per ml / g / piece
+  note VARCHAR(200) NOT NULL DEFAULT '',
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_materials_name (name),
+  CONSTRAINT fk_material_product FOREIGN KEY (product_id) REFERENCES products (id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
 CREATE TABLE IF NOT EXISTS stock_purchases (
   id INT UNSIGNED NOT NULL AUTO_INCREMENT,
   product_id INT UNSIGNED DEFAULT NULL,
-  product_name VARCHAR(120) NOT NULL,
+  material_id INT UNSIGNED DEFAULT NULL,       -- set on material batches; old ones name a product size
+  product_name VARCHAR(120) NOT NULL,          -- product or material name
   size_label VARCHAR(30) NOT NULL DEFAULT '',
+  unit VARCHAR(10) NOT NULL DEFAULT '',
   qty INT UNSIGNED NOT NULL,
   unit_cost INT UNSIGNED NOT NULL,
   total_cost INT UNSIGNED NOT NULL DEFAULT 0,
@@ -175,7 +195,8 @@ CREATE TABLE IF NOT EXISTS stock_purchases (
   PRIMARY KEY (id),
   KEY idx_purchases_on (purchased_on),
   KEY idx_purchases_status (status),
-  CONSTRAINT fk_purchase_product FOREIGN KEY (product_id) REFERENCES products (id) ON DELETE SET NULL
+  CONSTRAINT fk_purchase_product FOREIGN KEY (product_id) REFERENCES products (id) ON DELETE SET NULL,
+  CONSTRAINT fk_purchase_material FOREIGN KEY (material_id) REFERENCES materials (id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE IF NOT EXISTS expenses (
@@ -285,4 +306,37 @@ CREATE TABLE IF NOT EXISTS investor_payouts (
   PRIMARY KEY (id),
   KEY idx_payouts_investor (investor_id, month),
   CONSTRAINT fk_payout_investor FOREIGN KEY (investor_id) REFERENCES investors (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- Bottling: materials turned into bottles of a product size.
+CREATE TABLE IF NOT EXISTS bottlings (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  product_id INT UNSIGNED DEFAULT NULL,
+  product_name VARCHAR(120) NOT NULL,
+  size_label VARCHAR(30) NOT NULL,
+  qty INT UNSIGNED NOT NULL,
+  unit_cost INT UNSIGNED NOT NULL,
+  total_cost INT UNSIGNED NOT NULL,
+  made_on DATE NOT NULL,
+  note VARCHAR(200) NOT NULL DEFAULT '',
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  KEY idx_bottlings_on (made_on),
+  CONSTRAINT fk_bottling_product FOREIGN KEY (product_id) REFERENCES products (id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- What one bottling used, at the material's cost on the day.
+CREATE TABLE IF NOT EXISTS bottling_materials (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  bottling_id INT UNSIGNED NOT NULL,
+  material_id INT UNSIGNED DEFAULT NULL,
+  material_name VARCHAR(80) NOT NULL,
+  unit VARCHAR(10) NOT NULL,
+  qty DECIMAL(14,2) NOT NULL,
+  unit_cost DECIMAL(14,4) NOT NULL,
+  cost DECIMAL(14,2) NOT NULL,
+  PRIMARY KEY (id),
+  KEY idx_bm_bottling (bottling_id),
+  CONSTRAINT fk_bm_bottling FOREIGN KEY (bottling_id) REFERENCES bottlings (id) ON DELETE CASCADE,
+  CONSTRAINT fk_bm_material FOREIGN KEY (material_id) REFERENCES materials (id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
