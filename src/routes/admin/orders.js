@@ -314,7 +314,9 @@ const saleSchema = z.object({
     .refine(isDayKey, 'Pick the sale date')
     .refine((d) => d <= dayKey(new Date()), "The sale date can't be in the future"),
   channel: z.enum(['local', 'online', 'pr'], { error: 'Pick the order type' }).default('local'),
-  status: z.enum(['in_progress', 'delivered'], { error: 'Unknown status' }).default('in_progress'),
+  // Local sales are entered after the customer has paid and left, so they
+  // skip the confirm/deliver steps; online and PR orders still go through them.
+  status: z.enum(['in_progress', 'delivered'], { error: 'Unknown status' }).optional(),
   customer: z.object({
     // Name and number are optional for walk-in sales; left empty they're saved as "nil".
     fullName: z
@@ -355,6 +357,7 @@ const saleSchema = z.object({
 
 router.post('/orders', async (req, res) => {
   const body = parse(saleSchema, req.body);
+  body.status ??= body.channel === 'local' ? 'delivered' : 'in_progress';
 
   const id = await transaction(async (conn) => {
     const slugs = [...new Set(body.items.map((i) => i.slug))];
