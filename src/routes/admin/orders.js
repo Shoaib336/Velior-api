@@ -13,13 +13,28 @@ const router = Router();
 // Admin labels, for error messages.
 const LABEL = { confirmed: 'New', in_progress: 'Confirmed', delivered: 'Delivered', cancelled: 'Cancelled' };
 
-// Allowed status moves (see the admin README).
+// Allowed status moves (see the admin README). An online order walks
+// New → Confirmed → Delivered; a local or PR sale is entered after the
+// handover, so it's complete from the start and can only be cancelled or
+// restored — it never goes back into New Orders.
 const MOVES = {
-  confirmed: ['in_progress', 'cancelled'],
-  in_progress: ['delivered', 'cancelled', 'confirmed'],
-  delivered: ['in_progress'],
-  cancelled: ['confirmed'],
+  online: {
+    confirmed: ['in_progress', 'cancelled'],
+    in_progress: ['delivered', 'cancelled', 'confirmed'],
+    delivered: ['in_progress'],
+    cancelled: ['confirmed'],
+  },
+  counter: {
+    confirmed: ['delivered', 'cancelled'],
+    in_progress: ['delivered', 'cancelled'],
+    delivered: ['cancelled'],
+    cancelled: ['delivered'],
+  },
 };
+
+/** Local and PR sales skip the confirmation flow; everything else is an online order. */
+const isCounter = (channel) => channel === 'local' || channel === 'pr';
+const movesFor = (channel) => (isCounter(channel) ? MOVES.counter : MOVES.online);
 
 // Orders here carry purchase prices; the storefront's never do.
 const ADMIN = { admin: true };
@@ -461,19 +476,28 @@ router.patch('/orders/:number', async (req, res) => {
     const from = row.status;
     const to = body.status;
     if (to && to !== from) {
-      if (!MOVES[from].includes(to)) {
+      const allowed = movesFor(row.channel)[from] ?? [];
+      if (!allowed.includes(to)) {
         throw new HttpError(409, `A ${LABEL[from].toLowerCase()} order can't be moved to ${LABEL[to].toLowerCase()}`);
       }
+      const counter = isCounter(row.channel);
       sets.push('status = ?');
       params.push(to);
       if (to === 'in_progress') sets.push(from === 'confirmed' ? 'in_progress_at = NOW()' : 'delivered_at = NULL');
-      if (to === 'delivered') sets.push('delivered_at = NOW()');
-      if (to === 'confirmed') sets.push('in_progress_at = NULL', 'delivered_at = NULL', 'cancelled_at = NULL');
+      // A restored local/PR sale keeps the day it was handed over, not today.
+      if (to === 'delivered') {
+        sets.push('in_progress_at = COALESCE(in_progress_at, placed_at)');
+        sets.push(counter ? 'delivered_at = placed_at' : 'delivered_at = NOW()');
+      }
+      if (to === 'confirmed') sets.push('in_progress_at = NULL', 'delivered_at = NULL');
       if (to === 'cancelled') {
         sets.push('cancelled_at = NOW()');
         await returnStock(conn, row.id);
       }
-      if (from === 'cancelled') await takeStock(conn, row.id);
+      if (from === 'cancelled') {
+        sets.push('cancelled_at = NULL');
+        await takeStock(conn, row.id);
+      }
     }
 
     if (sets.length) await conn.query(`UPDATE orders SET ${sets.join(', ')} WHERE id = ?`, [...params, row.id]);
